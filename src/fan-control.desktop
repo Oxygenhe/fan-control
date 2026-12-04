@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=风扇控制
+Name[en]=Fan Control
+GenericName=风扇控制
+Comment=Dell G3 3590 风扇曲线与手动控速
+Exec=/usr/local/bin/fan-control
+Icon=fan-control
+Terminal=false
+Categories=Settings;
+Keywords=fan;cooling;thermal;风扇;散热;温度;
+StartupNotify=true
+StartupWMClass=io.github.fancontrol

@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Dell G3 3590 风扇控制守护进程。
+
+通过 alienware_wmi 暴露的 fan1_boost / fan2_boost (0-100) 调节风扇转速，
+不写 SMM、不碰 EC、不使用非白名单的 dell-smm-hwmon。
+
+boost=0 表示把控制权交还 BIOS，因此本守护进程只会“加力”，
+任何时候都不会让机器比固件自身的曲线更安静。
+
+控制接口：/run/fan-curve/control.sock，每行一个 JSON 命令。
+状态输出：/run/fan-curve/status.json
+"""
+
+import argparse
+import glob
+import json
+import os
+import signal
+import socket
+import sys
+import time
+
+INTERVAL = 3.0        # 自动模式的采样周期（秒）
+MAX_STEP_DOWN = 8     # 每周期最多回落多少，避免风扇忽快忽慢
+SMOOTH_ALPHA = 0.35   # 温度指数平滑系数，抑制 turbo 尖峰引起的抖动
+DEADBAND = 2.0        # 平滑温度变化小于该值时维持当前 boost
+PANIC_TEMP = 92.0     # 达到此温度直接拉满
+
+RUNDIR = "/run/fan-curve"
+SOCKET_PATH = os.path.join(RUNDIR, "control.sock")
+STATUS_PATH = os.path.join(RUNDIR, "status.json")
+CONFIG_PATH = "/var/lib/fan-curve/config.json"
+DEFAULTS_PATH = "/etc/default/fan-curve"
+
+CURVES = {
+    "silent": [[60, 0], [70, 15], [78, 45], [84, 80], [88, 100]],
+    "balanced": [[55, 0], [60, 15], [65, 30], [70, 50], [75, 70], [80, 85], [85, 100]],
+    "performance": [[45, 25], [55, 45], [65, 70], [75, 90], [80, 100]],
+}
+DEFAULT_PRESET = "balanced"
+
+running = True
+state = {
+    "mode": "auto",
+    "preset": DEFAULT_PRESET,
+    "curve": [list(p) for p in CURVES[DEFAULT_PRESET]],
+    "manual_boost": 50,
+}
+# 平滑温度与“上次决策温度”缓存，曲线或模式变更时必须失效
+ema = {}
+decided = {}
+target_boost = {}
+
+
+def invalidate_decision():
+    """曲线/模式变了，丢掉旧决策缓存，让新曲线立即生效。"""
+    decided.clear()
+    ema.clear()
+    target_boost.clear()
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+# ---------- 硬件访问 ----------
+
+def find_hwmon(name):
+    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+        try:
+            with open(os.path.join(d, "name")) as f:
+                if f.read().strip() == name:
+                    return d
+        except OSError:
+            continue
+    return None
+
+
+def read_milli(path):
+    """读取以毫单位表示的属性（温度 m°C）。"""
+    try:
+        with open(path) as f:
+            return int(f.read().strip()) / 1000.0
+    except (OSError, ValueError):
+        return None
+
+
+def read_int(path):
+    """读取本来就是整数的属性（风扇 RPM、boost 0-100）。"""
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def cpu_temp(coretemp):
+    if not coretemp:
+        return None
+    vals = [v for v in (read_milli(p) for p in glob.glob(os.path.join(coretemp, "temp*_input")))
+            if v is not None]
+    return max(vals) if vals else None
+
+
+def gpu_temp(aw):
+    return read_milli(os.path.join(aw, "temp2_input"))
+
+
+def read_fan_rpm(aw, fan):
+    return read_int(os.path.join(aw, f"fan{fan}_input"))
+
+
+def read_boost(aw, fan):
+    return read_int(os.path.join(aw, f"fan{fan}_boost"))
+
+
+def write_boost(aw, fan, value):
+    path = os.path.join(aw, f"fan{fan}_boost")
+    try:
+        with open(path, "w") as f:
+            f.write(str(int(value)))
+        return True
+    except OSError as e:
+        log(f"写入 {path} 失败: {e}")
+        return False
+
+
+def boost_for(temp, curve):
+    if temp is None:
+        return None
+    if temp >= PANIC_TEMP:
+        return 100
+    if temp <= curve[0][0]:
+        return curve[0][1]
+    for (t0, b0), (t1, b1) in zip(curve, curve[1:]):
+        if t0 <= temp <= t1:
+            return int(round(b0 + (temp - t0) / (t1 - t0) * (b1 - b0)))
+    return curve[-1][1]
+
+
+# ---------- 配置与状态 ----------
+
+def sanitize_curve(points):
+    pts = []
+    for p in points or []:
+        try:
+            t, b = int(round(float(p[0]))), int(round(float(p[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+        pts.append([max(30, min(95, t)), max(0, min(100, b))])
+    pts.sort()
+    out = []
+    for p in pts:
+        if not out or p[0] != out[-1][0]:
+            out.append(p)
+    if len(out) < 2:
+        return None
+    return out
+
+
+def load_config():
+    try:
+        with open(CONFIG_PATH) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return
+    mode = cfg.get("mode")
+    if mode in ("auto", "manual"):
+        state["mode"] = mode
+    preset = cfg.get("preset")
+    if preset in CURVES or preset == "custom":
+        state["preset"] = preset
+    curve = sanitize_curve(cfg.get("curve"))
+    if curve:
+        state["curve"] = curve
+    mb = cfg.get("manual_boost")
+    if isinstance(mb, int) and 0 <= mb <= 100:
+        state["manual_boost"] = mb
+    if state["preset"] in CURVES:
+        state["curve"] = [list(p) for p in CURVES[state["preset"]]]
+
+
+def save_config():
+    try:
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, CONFIG_PATH)
+    except OSError as e:
+        log(f"保存配置失败: {e}")
+
+
+def write_status(aw, extra=None):
+    ct = cpu_temp(find_hwmon("coretemp"))
+    gt = gpu_temp(aw)
+    data = {
+        "ts": time.time(),
+        "cpu": ct,
+        "gpu": gt,
+        "fan1": read_fan_rpm(aw, 1),
+        "fan2": read_fan_rpm(aw, 2),
+        "boost1": read_boost(aw, 1),
+        "boost2": read_boost(aw, 2),
+        "mode": state["mode"],
+        "preset": state["preset"],
+        "curve": state["curve"],
+        "manual_boost": state["manual_boost"],
+        "presets": CURVES,
+        "ok": True,
+    }
+    if extra:
+        data.update(extra)
+    try:
+        os.makedirs(RUNDIR, exist_ok=True)
+        tmp = STATUS_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, STATUS_PATH)
+    except OSError as e:
+        log(f"写入状态失败: {e}")
+
+
+# ---------- 命令处理 ----------
+
+def apply_now(aw, fan, value):
+    if write_boost(aw, fan, value):
+        return True
+    return False
+
+
+def handle_command(cmd, aw):
+    """返回 (reply_dict, 是否需要立即重算)"""
+    name = cmd.get("cmd")
+
+    if name == "status":
+        return {}, False
+
+    if name == "set_mode":
+        mode = cmd.get("mode")
+        if mode not in ("auto", "manual"):
+            return {"error": "mode 必须是 auto 或 manual"}, False
+        state["mode"] = mode
+        save_config()
+        invalidate_decision()
+        log(f"模式切换 -> {mode}")
+        return {}, True
+
+    if name == "set_boost":
+        try:
+            b = int(cmd.get("boost"))
+        except (TypeError, ValueError):
+            return {"error": "boost 必须是 0-100 的整数"}, False
+        b = max(0, min(100, b))
+        state["mode"] = "manual"
+        state["manual_boost"] = b
+        save_config()
+        invalidate_decision()
+        for fan in (1, 2):
+            apply_now(aw, fan, b)
+        log(f"手动 boost -> {b}")
+        return {}, True
+
+    if name == "set_preset":
+        preset = cmd.get("preset")
+        if preset not in CURVES:
+            return {"error": f"未知预设 {preset}"}, False
+        state["preset"] = preset
+        state["curve"] = [list(p) for p in CURVES[preset]]
+        state["mode"] = "auto"
+        save_config()
+        invalidate_decision()
+        log(f"预设 -> {preset}")
+        return {}, True
+
+    if name == "set_curve":
+        curve = sanitize_curve(cmd.get("curve"))
+        if not curve:
+            return {"error": "曲线至少需要 2 个有效点"}, False
+        state["curve"] = curve
+        state["preset"] = "custom"
+        state["mode"] = "auto"
+        save_config()
+        invalidate_decision()
+        log(f"自定义曲线 -> {curve}")
+        return {}, True
+
+    if name == "reset":
+        state["mode"] = "auto"
+        state["preset"] = DEFAULT_PRESET
+        state["curve"] = [list(p) for p in CURVES[DEFAULT_PRESET]]
+        state["manual_boost"] = 50
+        save_config()
+        invalidate_decision()
+        log("恢复默认设置")
+        return {}, True
+
+    return {"error": f"未知命令 {name}"}, False
+
+
+# ---------- 主循环 ----------
+
+def on_signal(signum, _frame):
+    global running
+    log(f"收到信号 {signum}，准备退出")
+    running = False
+
+
+def reset_fans(aw):
+    for fan in (1, 2):
+        if write_boost(aw, fan, 0):
+            log(f"fan{fan}_boost 已归零（交还 BIOS）")
+
+
+def setup_socket():
+    os.makedirs(RUNDIR, exist_ok=True)
+    try:
+        os.unlink(SOCKET_PATH)
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(SOCKET_PATH)
+    os.chmod(SOCKET_PATH, 0o660)
+    gid = None
+    try:
+        with open(DEFAULTS_PATH) as f:
+            for line in f:
+                if line.startswith("GROUP="):
+                    gid = int(line.split("=", 1)[1].strip())
+    except (OSError, ValueError):
+        pass
+    if gid is not None:
+        try:
+            os.chown(SOCKET_PATH, 0, gid)
+        except OSError:
+            pass
+    else:
+        os.chmod(SOCKET_PATH, 0o666)
+    srv.listen(8)
+    srv.setblocking(False)
+    return srv
+
+
+def serve_once(srv, aw):
+    """处理一个待处理连接，返回是否有命令到达"""
+    try:
+        conn, _ = srv.accept()
+    except (BlockingIOError, InterruptedError):
+        return False
+    handled = False
+    with conn:
+        conn.settimeout(0.5)
+        buf = b""
+        try:
+            while b"\n" not in buf and len(buf) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+        except (socket.timeout, OSError):
+            pass
+        reply = {"ok": True}
+        for line in buf.decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                cmd = json.loads(line)
+            except ValueError:
+                reply = {"ok": False, "error": "无法解析的 JSON"}
+                continue
+            err, _ = handle_command(cmd, aw)
+            handled = True
+            if err.get("error"):
+                reply = {"ok": False, "error": err["error"]}
+        try:
+            conn.sendall((json.dumps(reply) + "\n").encode())
+        except OSError:
+            pass
+    return handled
+
+
+def main():
+    global running
+    ap = argparse.ArgumentParser(description="Dell G3 3590 fan control daemon")
+    ap.add_argument("--once", action="store_true", help="打印一次状态后退出")
+    ap.add_argument("--reset", action="store_true", help="两个风扇 boost 归零后退出")
+    args = ap.parse_args()
+
+    aw = find_hwmon("alienware_wmi")
+    if aw is None:
+        log("找不到 alienware_wmi 的 hwmon 节点，退出")
+        return 1
+
+    if args.reset:
+        reset_fans(aw)
+        return 0
+
+    if args.once:
+        write_status(aw)
+        with open(STATUS_PATH) as f:
+            print(f.read())
+        return 0
+
+    load_config()
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    srv = setup_socket()
+    log(f"启动：mode={state['mode']} preset={state['preset']} interval={INTERVAL}s")
+    log(f"控制接口 {SOCKET_PATH}")
+
+    cur = {1: 0, 2: 0}
+    reset_fans(aw)
+    write_status(aw)
+
+    fail_streak = 0
+
+    def control_tick():
+        nonlocal fail_streak
+        ct = cpu_temp(find_hwmon("coretemp"))
+        gt = gpu_temp(aw)
+
+        if ct is None and gt is None:
+            fail_streak += 1
+            log(f"温度读取失败（连续 {fail_streak} 次）")
+            if fail_streak >= 20:
+                log("温度持续不可读，风扇拉满以确保安全")
+                for fan in (1, 2):
+                    write_boost(aw, fan, 100)
+                    cur[fan] = 100
+            return
+        fail_streak = 0
+
+        if state["mode"] == "manual":
+            want = max(0, min(100, state["manual_boost"]))
+            for fan in (1, 2):
+                if cur[fan] != want and write_boost(aw, fan, want):
+                    cur[fan] = want
+            return
+
+        raw = {"cpu": ct, "gpu": gt}
+        for key, val in raw.items():
+            if val is None:
+                continue
+            ema[key] = val if key not in ema else ema[key] + SMOOTH_ALPHA * (val - ema[key])
+
+        curve = state["curve"]
+        for fan, keys in ((1, ("cpu",)), (2, ("cpu", "gpu"))):
+            vals = [ema[k] for k in keys if k in ema]
+            if not vals:
+                continue
+            smooth = max(vals)
+            hottest = max(v for v in (raw[k] for k in keys) if v is not None)
+            if hottest >= PANIC_TEMP:
+                want = 100
+                decided[fan] = smooth
+                target_boost[fan] = 100
+            elif fan in decided and abs(smooth - decided[fan]) < DEADBAND:
+                # 温度没明显变化：沿用上次算出的目标值，
+                # 但输出仍会被下面的限幅逐次逼近，不会卡在半路
+                want = target_boost.get(fan, cur[fan])
+            else:
+                want = boost_for(smooth, curve)
+                decided[fan] = smooth
+                target_boost[fan] = want
+            if want is None:
+                continue
+            if want < cur[fan]:
+                want = max(want, cur[fan] - MAX_STEP_DOWN)
+            if want != cur[fan] and write_boost(aw, fan, want):
+                log(f"CPU={ct}°C GPU={gt}°C 平滑={ema.get('cpu', 0):.1f}°C -> "
+                    f"fan{fan}_boost {cur[fan]} => {want}")
+                cur[fan] = want
+
+    while running:
+        deadline = time.monotonic() + INTERVAL
+        while running and time.monotonic() < deadline:
+            if serve_once(srv, aw):
+                control_tick()
+                write_status(aw)
+            time.sleep(0.2)
+        if not running:
+            break
+        control_tick()
+        write_status(aw)
+
+    reset_fans(aw)
+    write_status(aw, {"ok": False, "stopped": True})
+    srv.close()
+    try:
+        os.unlink(SOCKET_PATH)
+    except OSError:
+        pass
+    log("已退出")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

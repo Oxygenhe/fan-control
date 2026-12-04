@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""Dell G3 3590 风扇控制面板。
+
+GUI 以普通用户运行，通过 /run/fan-curve/control.sock 向 root 守护进程下发指令，
+自身不写任何 sysfs 节点，也不需要提权。
+"""
+
+import json
+import os
+import socket
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "io.github.fancontrol"
+STATUS_PATH = "/run/fan-curve/status.json"
+SOCKET_PATH = "/run/fan-curve/control.sock"
+
+CSS = b"""
+.metric-title { font-size: 11px; font-weight: 600; }
+.metric-value { font-size: 27px; font-weight: 700; }
+.metric-unit  { font-size: 12px; }
+.metric-card  { padding: 14px 16px; }
+.hint         { font-size: 12px; }
+"""
+
+
+def send_cmd(payload, timeout=1.5):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(SOCKET_PATH)
+        s.sendall((json.dumps(payload) + "\n").encode())
+        data = s.recv(65536)
+        s.close()
+        return json.loads(data.decode() or "{}")
+    except (OSError, ValueError) as e:
+        return {"ok": False, "error": str(e)}
+
+
+def read_status():
+    try:
+        with open(STATUS_PATH) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+class CurveEditor(Gtk.DrawingArea):
+    """可拖拽的风扇曲线编辑器。横轴温度 °C，纵轴 boost 0-100。"""
+
+    TEMP_MIN, TEMP_MAX = 40.0, 95.0
+    PAD_L, PAD_R, PAD_T, PAD_B = 46, 18, 16, 28
+
+    def __init__(self, on_change):
+        super().__init__()
+        self.points = []
+        self.on_change = on_change
+        self._drag_index = None
+        self._drag_start = None
+        self._style = Adw.StyleManager.get_default()
+        self._style.connect("notify::dark", lambda *_: self.queue_draw())
+        self.set_draw_func(self._draw)
+        self.set_hexpand(True)
+        self.set_vexpand(True)
+        self.set_size_request(-1, 250)
+        g = Gtk.GestureDrag()
+        g.connect("drag-begin", self._on_begin)
+        g.connect("drag-update", self._on_update)
+        g.connect("drag-end", self._on_end)
+        self.add_controller(g)
+
+    # ---- 坐标映射 ----
+    def _geom(self, w, h):
+        plot_w = max(1, w - self.PAD_L - self.PAD_R)
+        plot_h = max(1, h - self.PAD_T - self.PAD_B)
+        return plot_w, plot_h
+
+    def _to_px(self, t, b, w, h):
+        pw, ph = self._geom(w, h)
+        x = self.PAD_L + (t - self.TEMP_MIN) / (self.TEMP_MAX - self.TEMP_MIN) * pw
+        y = self.PAD_T + (1 - b / 100.0) * ph
+        return x, y
+
+    def _to_data(self, x, y, w, h):
+        pw, ph = self._geom(w, h)
+        t = self.TEMP_MIN + (x - self.PAD_L) / pw * (self.TEMP_MAX - self.TEMP_MIN)
+        b = (1 - (y - self.PAD_T) / ph) * 100.0
+        return t, b
+
+    def set_points(self, points):
+        self.points = [[int(p[0]), int(p[1])] for p in points]
+        self.queue_draw()
+
+    # ---- 绘制 ----
+    def _draw(self, _area, cr, w, h):
+        dark = self._style.get_dark()
+        fg = (1, 1, 1) if dark else (0, 0, 0)
+        grid_a = 0.16 if dark else 0.10
+        label_a = 0.55 if dark else 0.45
+        line = (0.384, 0.647, 0.918) if dark else (0.208, 0.518, 0.894)
+        pw, ph = self._geom(w, h)
+
+        cr.set_line_width(1)
+        # 横向网格 + boost 刻度
+        cr.set_font_size(10)
+        for b in range(0, 101, 25):
+            _, y = self._to_px(self.TEMP_MIN, b, w, h)
+            cr.set_source_rgba(*fg, grid_a)
+            cr.move_to(self.PAD_L, y)
+            cr.line_to(self.PAD_L + pw, y)
+            cr.stroke()
+            cr.set_source_rgba(*fg, label_a)
+            txt = str(b)
+            ext = cr.text_extents(txt)
+            cr.move_to(self.PAD_L - 8 - ext.width, y + ext.height / 2 - 1)
+            cr.show_text(txt)
+        # 纵向网格 + 温度刻度
+        for t in range(int(self.TEMP_MIN), int(self.TEMP_MAX) + 1, 10):
+            x, _ = self._to_px(t, 0, w, h)
+            cr.set_source_rgba(*fg, grid_a)
+            cr.move_to(x, self.PAD_T)
+            cr.line_to(x, self.PAD_T + ph)
+            cr.stroke()
+            cr.set_source_rgba(*fg, label_a)
+            txt = f"{t}°"
+            ext = cr.text_extents(txt)
+            cr.move_to(x - ext.width / 2, self.PAD_T + ph + 16)
+            cr.show_text(txt)
+
+        if len(self.points) < 2:
+            return
+
+        pts = sorted(self.points)
+        # 填充
+        cr.set_source_rgba(*line, 0.18)
+        cr.move_to(*self._to_px(pts[0][0], pts[0][1], w, h))
+        for t, b in pts[1:]:
+            cr.line_to(*self._to_px(t, b, w, h))
+        last_x, _ = self._to_px(pts[-1][0], pts[-1][1], w, h)
+        first_x, base_y = self._to_px(pts[0][0], 0, w, h)
+        cr.line_to(last_x, base_y)
+        cr.line_to(first_x, base_y)
+        cr.close_path()
+        cr.fill()
+
+        # 折线
+        cr.set_source_rgba(*line, 1)
+        cr.set_line_width(2.2)
+        cr.move_to(*self._to_px(pts[0][0], pts[0][1], w, h))
+        for t, b in pts[1:]:
+            cr.line_to(*self._to_px(t, b, w, h))
+        cr.stroke()
+
+        # 控制点
+        for i, (t, b) in enumerate(self.points):
+            x, y = self._to_px(t, b, w, h)
+            active = (i == self._drag_index)
+            cr.set_source_rgba(*line, 1)
+            cr.arc(x, y, 7.5 if active else 5.5, 0, 6.2832)
+            cr.fill()
+            cr.set_source_rgba(1, 1, 1, 0.95 if not dark else 0.9)
+            cr.arc(x, y, 2.6, 0, 6.2832)
+            cr.fill()
+            if active:
+                cr.set_source_rgba(*fg, 0.75)
+                cr.set_font_size(10)
+                txt = f"{t}°C / {b}"
+                ext = cr.text_extents(txt)
+                cr.move_to(min(x + 10, w - ext.width - 4), y - 10)
+                cr.show_text(txt)
+
+    # ---- 拖拽 ----
+    def _on_begin(self, _g, x, y):
+        w, h = self.get_width(), self.get_height()
+        best, best_d = None, 20.0
+        for i, (t, b) in enumerate(self.points):
+            px, py = self._to_px(t, b, w, h)
+            d = ((px - x) ** 2 + (py - y) ** 2) ** 0.5
+            if d < best_d:
+                best, best_d = i, d
+        self._drag_index = best
+        self._drag_start = tuple(self.points[best]) if best is not None else None
+        self.queue_draw()
+
+    def _on_update(self, _g, ox, oy):
+        if self._drag_index is None or self._drag_start is None:
+            return
+        w, h = self.get_width(), self.get_height()
+        pw, ph = self._geom(w, h)
+        dt = ox / pw * (self.TEMP_MAX - self.TEMP_MIN)
+        db = -oy / ph * 100.0
+        t0, b0 = self._drag_start
+        t = int(round(t0 + dt))
+        b = int(round(b0 + db))
+
+        pts = sorted(self.points)
+        idx = pts.index(self.points[self._drag_index])
+        lo = int(pts[idx - 1][0]) + 1 if idx > 0 else int(self.TEMP_MIN)
+        hi = int(pts[idx + 1][0]) - 1 if idx < len(pts) - 1 else int(self.TEMP_MAX)
+        t = max(lo, min(hi, t))
+        b = max(0, min(100, b))
+        self.points[self._drag_index] = [t, b]
+        self.queue_draw()
+
+    def _on_end(self, _g, _ox, _oy):
+        if self._drag_index is not None:
+            self.on_change(sorted(self.points))
+        self._drag_index = None
+        self.queue_draw()
+
+
+class FanWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="风扇控制")
+        self.set_default_size(760, 700)
+        self._suppress = False
+        self._boost_timeout = None
+        self._last_mode = None
+        self._banner_kind = None
+
+        header = Adw.HeaderBar()
+        title = Adw.WindowTitle(title="风扇控制", subtitle="Dell G3 3590")
+        header.set_title_widget(title)
+        reset_btn = Gtk.Button(icon_name="edit-undo-symbolic")
+        reset_btn.set_tooltip_text("恢复默认曲线")
+        reset_btn.connect("clicked", self._on_reset)
+        header.pack_end(reset_btn)
+
+        self.banner = Adw.Banner(title="风扇服务未运行：sudo systemctl start fan-curve", revealed=False)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        body.set_margin_top(16)
+        body.set_margin_bottom(16)
+        body.set_margin_start(18)
+        body.set_margin_end(18)
+
+        body.append(self._build_metrics())
+        body.append(self._build_modes())
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.add_titled(self._build_auto_page(), "auto", "自动曲线")
+        self.stack.add_titled(self._build_manual_page(), "manual", "手动")
+
+        switcher = Gtk.StackSwitcher()
+        switcher.set_stack(self.stack)
+        switcher.set_halign(Gtk.Align.CENTER)
+        body.append(switcher)
+        body.append(self.stack)
+
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_child(body)
+        scroller.set_vexpand(True)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.append(header)
+        root.append(self.banner)
+        root.append(scroller)
+        self.set_content(root)
+
+        GLib.timeout_add(1000, self._tick)
+        self._tick()
+
+    # ---------- 界面搭建 ----------
+    def _metric(self, title, icon):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.add_css_class("metric-card")
+
+        head = Gtk.Box(spacing=6)
+        img = Gtk.Image.new_from_icon_name(icon)
+        img.set_pixel_size(14)
+        img.add_css_class("dim-label")
+        lbl_t = Gtk.Label(label=title)
+        lbl_t.add_css_class("metric-title")
+        lbl_t.add_css_class("dim-label")
+        head.append(img)
+        head.append(lbl_t)
+        head.set_halign(Gtk.Align.START)
+
+        row = Gtk.Box(spacing=3)
+        row.set_valign(Gtk.Align.END)
+        val = Gtk.Label(label="--")
+        val.add_css_class("metric-value")
+        val.set_xalign(0)
+        unit = Gtk.Label(label="")
+        unit.add_css_class("metric-unit")
+        unit.add_css_class("dim-label")
+        unit.set_valign(Gtk.Align.END)
+        row.append(val)
+        row.append(unit)
+
+        box.append(head)
+        box.append(row)
+        return box, val, unit
+
+    def _build_metrics(self):
+        grid = Gtk.Box(spacing=10, homogeneous=True)
+        specs = [
+            ("CPU 温度", "weather-clear-symbolic", "°C"),
+            ("GPU 温度", "video-display-symbolic", "°C"),
+            ("CPU 风扇", "weather-windy-symbolic", "RPM"),
+            ("GPU 风扇", "weather-windy-symbolic", "RPM"),
+        ]
+        self.metrics = {}
+        for title, icon, unit in specs:
+            box, val, unit_lbl = self._metric(title, icon)
+            unit_lbl.set_label(unit)
+            card = Gtk.Frame()
+            card.add_css_class("card")
+            card.set_child(box)
+            card.set_hexpand(True)
+            grid.append(card)
+            self.metrics[title] = val
+        return grid
+
+    def _build_modes(self):
+        box = Gtk.Box(spacing=10)
+        self.btn_auto = Gtk.ToggleButton(label="自动曲线")
+        self.btn_manual = Gtk.ToggleButton(label="手动")
+        self.btn_manual.set_group(self.btn_auto)
+        self.btn_auto.connect("toggled", self._on_mode)
+        box.append(self.btn_auto)
+        box.append(self.btn_manual)
+
+        self.preset_box = Gtk.Box(spacing=0)
+        self.preset_box.add_css_class("linked")
+        self.preset_btns = {}
+        for key, label in (("silent", "静音"), ("balanced", "平衡"), ("performance", "性能")):
+            b = Gtk.ToggleButton(label=label)
+            if self.preset_btns:
+                b.set_group(list(self.preset_btns.values())[0])
+            b.connect("clicked", self._on_preset, key)
+            self.preset_btns[key] = b
+            self.preset_box.append(b)
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        box.append(self.preset_box)
+        box.set_halign(Gtk.Align.CENTER)
+        return box
+
+    def _build_auto_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+
+        self.curve = CurveEditor(self._on_curve_changed)
+        frame = Gtk.Frame()
+        frame.add_css_class("card")
+        frame.set_child(self.curve)
+        box.append(frame)
+
+        self.curve_hint = Gtk.Label()
+        self.curve_hint.add_css_class("hint")
+        self.curve_hint.add_css_class("dim-label")
+        self.curve_hint.set_xalign(0)
+        self.curve_hint.set_wrap(True)
+        box.append(self.curve_hint)
+
+        tip = Gtk.Label(label="拖动控制点调整曲线：横轴为温度，纵轴为风扇加力强度。"
+                              "boost=0 表示完全交给 BIOS，守护进程只会加力，不会让机器更安静。")
+        tip.add_css_class("hint")
+        tip.add_css_class("dim-label")
+        tip.set_xalign(0)
+        tip.set_wrap(True)
+        box.append(tip)
+        return box
+
+    def _build_manual_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_valign(Gtk.Align.CENTER)
+
+        self.manual_label = Gtk.Label(label="50")
+        self.manual_label.add_css_class("metric-value")
+        self.manual_label.set_xalign(0.5)
+        box.append(self.manual_label)
+
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.scale.set_draw_value(False)
+        self.scale.set_value(50)
+        self.scale.set_size_request(320, -1)
+        self.scale.connect("value-changed", self._on_scale)
+        box.append(self.scale)
+
+        note = Gtk.Label(label="手动模式会一直保持该加力值，直到你切回自动曲线。"
+                               "建议只在需要临时降温时使用。")
+        note.add_css_class("hint")
+        note.add_css_class("dim-label")
+        note.set_wrap(True)
+        note.set_xalign(0.5)
+        box.append(note)
+        return box
+
+    # ---------- 交互 ----------
+    def _on_mode(self, btn):
+        if self._suppress:
+            return
+        mode = "auto" if self.btn_auto.get_active() else "manual"
+        self.stack.set_visible_child_name(mode)
+        res = send_cmd({"cmd": "set_mode", "mode": mode})
+        if not res.get("ok", True):
+            self._show_error(res.get("error"))
+
+    def _on_preset(self, btn, key):
+        if not btn.get_active() or self._suppress:
+            return
+        res = send_cmd({"cmd": "set_preset", "preset": key})
+        if not res.get("ok", True):
+            self._show_error(res.get("error"))
+
+    def _on_curve_changed(self, points):
+        res = send_cmd({"cmd": "set_curve", "curve": points})
+        if not res.get("ok", True):
+            self._show_error(res.get("error"))
+
+    def _on_scale(self, scale):
+        val = int(round(scale.get_value()))
+        self.manual_label.set_label(str(val))
+        if self._suppress:
+            return
+        if self._boost_timeout:
+            GLib.source_remove(self._boost_timeout)
+        self._boost_timeout = GLib.timeout_add(150, self._send_boost, val)
+
+    def _send_boost(self, val):
+        self._boost_timeout = None
+        send_cmd({"cmd": "set_boost", "boost": val})
+        return False
+
+    def _on_reset(self, _btn):
+        send_cmd({"cmd": "reset"})
+        self._tick()
+
+    def _show_error(self, msg):
+        self._set_banner(f"操作失败：{msg}", "error")
+        GLib.timeout_add(4000, self._clear_error_banner)
+
+    def _set_banner(self, text, kind):
+        self._banner_kind = kind
+        self.banner.set_title(text)
+        self.banner.set_revealed(True)
+
+    def _clear_error_banner(self):
+        if self._banner_kind == "error":
+            self._banner_kind = None
+            self.banner.set_revealed(False)
+        return False
+
+    # ---------- 状态同步 ----------
+    def _tick(self):
+        st = read_status()
+        if not st or st.get("stopped"):
+            if self._banner_kind != "service":
+                self._set_banner("风扇服务未运行：sudo systemctl start fan-curve", "service")
+                if not self.get_title().startswith("服务已停止"):
+                    self.set_title("服务已停止 · Dell G3 3590")
+            return True
+
+        if self._banner_kind == "service":
+            self._banner_kind = None
+            self.banner.set_revealed(False)
+
+        # 实时状态指示（可被辅助功能/无障碍树识别）
+        title = self.get_title()
+        prefix = "服务运行中 · 模式 %s · " % st.get("mode", "?")
+        if not title.startswith(prefix):
+            self.set_title(prefix + "Dell G3 3590")
+
+        def fmt(v, suffix=""):
+            return "--" if v is None else f"{v:.0f}{suffix}"
+
+        self.metrics["CPU 温度"].set_label(fmt(st.get("cpu")))
+        self.metrics["GPU 温度"].set_label(fmt(st.get("gpu")))
+        self.metrics["CPU 风扇"].set_label(fmt(st.get("fan1")))
+        self.metrics["GPU 风扇"].set_label(fmt(st.get("fan2")))
+
+        mode = st.get("mode", "auto")
+        if mode != self._last_mode:
+            self._last_mode = mode
+            self._suppress = True
+            if mode == "manual":
+                self.btn_manual.set_active(True)
+            else:
+                self.btn_auto.set_active(True)
+            self.stack.set_visible_child_name(mode)
+            self._suppress = False
+
+        preset = st.get("preset")
+        self._suppress = True
+        for key, btn in self.preset_btns.items():
+            btn.set_active(key == preset)
+        self._suppress = False
+
+        curve = st.get("curve") or []
+        if curve and curve != [list(p) for p in self.curve.points]:
+            if not self.curve._drag_index:
+                self.curve.set_points(curve)
+        if curve:
+            desc = "  ·  ".join(f"{int(t)}°C→{int(b)}" for t, b in curve)
+            self.curve_hint.set_label(f"当前曲线：{desc}")
+
+        if mode == "manual":
+            self._suppress = True
+            if abs(self.scale.get_value() - (st.get("manual_boost") or 0)) > 0.5:
+                self.scale.set_value(st.get("manual_boost") or 0)
+                self.manual_label.set_label(str(st.get("manual_boost")))
+            self._suppress = False
+        return True
+
+
+class FanApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def do_activate(self):
+        win = self.props.active_window
+        if not win:
+            win = FanWindow(self)
+        win.present()
+        path = getattr(self, "snapshot_path", None)
+        if path:
+            GLib.timeout_add(1600, self._snapshot, win, path)
+
+    def _snapshot(self, win, path):
+        try:
+            child = win.get_child()
+            paintable = Gtk.WidgetPaintable.new(child)
+            w, h = child.get_width(), child.get_height()
+            snap = Gtk.Snapshot()
+            paintable.snapshot(snap, w, h)
+            node = snap.to_node()
+            renderer = Gtk.Native.get_renderer(win)
+            texture = renderer.render_texture(node, None)
+            texture.save_to_png(path)
+            print(f"snapshot saved: {path} ({w}x{h})", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"snapshot failed: {e}", flush=True)
+        win.close()
+        return False
+
+
+def main():
+    snapshot = None
+    if "--snapshot" in sys.argv:
+        i = sys.argv.index("--snapshot")
+        if i + 1 < len(sys.argv):
+            snapshot = sys.argv[i + 1]
+        del sys.argv[i:i + 2]
+    app = FanApp()
+    app.snapshot_path = snapshot
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

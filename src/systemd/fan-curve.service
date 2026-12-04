@@ -1,0 +1,16 @@
+[Unit]
+Description=Dell G3 3590 fan curve (alienware_wmi fan boost)
+Documentation=man:sysfs-platform-alienware-wmi
+After=systemd-modules-load.service local-fs.target
+ConditionPathExists=/sys/class/hwmon/hwmon0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fan-curve
+ExecStopPost=/usr/local/bin/fan-curve --reset
+Restart=on-failure
+RestartSec=5
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target
